@@ -104,5 +104,38 @@ app.post('/admin/grant',h(async(q,r)=>{
   r.json({ok:true,plan,days:d});
 }));
 
-app.listen(process.env.PORT||3000,()=>console.log('Servidor escuchando'));
+const AI='ai_genre';
+// Tabla editable: género -> [BPM típico, tolerancia]
+const GENRES={'Amapiano':[112,5],'Deep House':[121,4],'Afro House':[122,4],'House':[124,5],'Tech House':[126,3],'Electro':[128,5],'EDM':[128,4],'Techno':[133,6]};
+function classify(f){
+  const sc=Object.entries(GENRES).map(([g,[c,w]])=>[g,Math.exp(-.5*((f.bpm-c)/w)**2)]);
+  const tot=sc.reduce((a,[,s])=>a+s,0)||1,k=Math.min(1,.4+f.bpmConf);
+  const top=sc.map(([genre,s])=>({genre,confidence:+((s/tot)*k).toFixed(2)})).sort((a,b)=>b.confidence-a.confidence);
+  return {genre:top[0].genre,confidence:top[0].confidence,alternatives:top.slice(1,3)};
+}
+const num=(v,lo,hi)=>Number.isFinite(v)&&v>=lo&&v<=hi;
+const goodFeatures=f=>f&&num(f.bpm,40,220)&&num(f.bpmConf,0,1)&&num(f.centroid,0,12000)&&Array.isArray(f.bands)&&f.bands.length===8;
+async function needPaid(q,r){
+  const ent=await entitlement(q.uid);
+  if(ent.features.includes(AI))return ent;
+  r.status(403).json({error:'La detección con IA está disponible en los planes de pago.'});return null;
+}
+app.post('/ai/genre',needAuth,h(async(q,r)=>{
+  const ent=await needPaid(q,r);if(!ent)return;
+  const f=q.body?.features;
+  if(!goodFeatures(f))return r.status(400).json({error:'No se pudo medir el tempo de esta canción.'});
+  const limit=ent.quotas[AI]??null,month=new Date().toISOString().slice(0,7);
+  const u=await pool.query(`INSERT INTO usage(user_id,quota,month,used) VALUES($1,$2,$3,1)
+    ON CONFLICT(user_id,quota,month) DO UPDATE SET used=usage.used+1
+    WHERE $4::int IS NULL OR usage.used<$4 RETURNING used`,[String(q.uid),AI,month,limit]);
+  if(!u.rows[0])return r.status(429).json({error:'Llegaste al límite mensual de análisis de tu plan.'});
+  r.json({...classify(f),used:u.rows[0].used,limit});
+}));
+app.post('/ai/feedback',needAuth,h(async(q,r)=>{
+  if(!(await needPaid(q,r)))return;
+  const genre=String(q.body?.genre||'').trim().slice(0,40),f=q.body?.features;
+  if(!genre||!goodFeatures(f))return r.status(400).json({error:'Datos inválidos.'});
+  await pool.query('INSERT INTO ai_labels(user_id,genre,features) VALUES($1,$2,$3)',[String(q.uid),genre,JSON.stringify(f)]);
+  r.json({ok:true});
+}));app.listen(process.env.PORT||3000,()=>console.log('Servidor escuchando'));
 init().then(()=>console.log('API lista')).catch(e=>console.error('Error al iniciar:',e.message));
