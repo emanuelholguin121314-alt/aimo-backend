@@ -104,17 +104,42 @@ app.post('/admin/grant',h(async(q,r)=>{
   r.json({ok:true,plan,days:d});
 }));
 
+// ================= IA de género: aprende de tus ejemplos =================
 const AI='ai_genre';
-// Tabla editable: género -> [BPM típico, tolerancia]
-const GENRES={'Amapiano':[112,5],'Deep House':[121,4],'Afro House':[122,4],'House':[124,5],'Tech House':[126,3],'Electro':[128,5],'EDM':[128,4],'Techno':[133,6]};
-function classify(f){
-  const sc=Object.entries(GENRES).map(([g,[c,w]])=>[g,Math.exp(-.5*((f.bpm-c)/w)**2)]);
+const GENRE_LIST=['House','Afro House','Tech House','Deep House','Melodic House','Techno','Guaracha','Aleteo','Zapateo','Champeta','Amapiano','Electro','EDM','Reggaetón','Otros'];
+// Respaldo cuando aún hay pocos ejemplos: género -> [BPM típico, tolerancia]
+const RULES={'Amapiano':[112,5],'Deep House':[121,4],'Afro House':[122,4],'House':[124,5],'Tech House':[126,3],'Electro':[128,5],'EDM':[128,4],'Techno':[133,6]};
+const num=(v,lo,hi)=>Number.isFinite(v)&&v>=lo&&v<=hi;
+const goodFeatures=f=>f&&num(f.bpm,40,220)&&num(f.bpmConf,0,1)&&num(f.centroid,0,12000)&&Array.isArray(f.bands)&&f.bands.length===8;
+// Huella de una canción: tempo, brillo, energía y reparto de graves/medios/agudos
+const vec=f=>[f.bpm,f.centroid,f.rolloff,f.zcr,f.rmsDb,f.dyn,...f.bands].map(x=>Number(x)||0);
+const W=[1.5,1,1,.8,.7,.7,...Array(8).fill(1)]; // el tempo pesa un poco más, pero no decide solo
+
+function byRules(f){
+  const sc=Object.entries(RULES).map(([g,[c,w]])=>[g,Math.exp(-.5*((f.bpm-c)/w)**2)]);
   const tot=sc.reduce((a,[,s])=>a+s,0)||1,k=Math.min(1,.4+f.bpmConf);
   const top=sc.map(([genre,s])=>({genre,confidence:+((s/tot)*k).toFixed(2)})).sort((a,b)=>b.confidence-a.confidence);
   return {genre:top[0].genre,confidence:top[0].confidence,alternatives:top.slice(1,3)};
 }
-const num=(v,lo,hi)=>Number.isFinite(v)&&v>=lo&&v<=hi;
-const goodFeatures=f=>f&&num(f.bpm,40,220)&&num(f.bpmConf,0,1)&&num(f.centroid,0,12000)&&Array.isArray(f.bands)&&f.bands.length===8;
+let LAB={t:0,rows:[],mu:[],sd:[]};
+async function labels(){
+  if(Date.now()-LAB.t<6e4)return LAB;
+  const rows=(await pool.query("SELECT genre,features FROM ai_labels WHERE genre<>'Otros' ORDER BY id DESC LIMIT 5000")).rows
+    .map(r=>({genre:r.genre,v:vec(r.features)}));
+  const n=rows.length||1,d=W.length,mu=Array(d).fill(0),va=Array(d).fill(0);
+  rows.forEach(r=>r.v.forEach((x,i)=>mu[i]+=x/n));
+  rows.forEach(r=>r.v.forEach((x,i)=>va[i]+=(x-mu[i])**2/n));
+  LAB={t:Date.now(),rows,mu,sd:va.map(s=>Math.sqrt(s)||1)};return LAB;
+}
+function knn(f,L,k=5){ // compara con las canciones más parecidas que ya tienen género
+  const v=vec(f),z=(x,i)=>(x-L.mu[i])/L.sd[i];
+  const near=L.rows.map(r=>{let s=0;for(let i=0;i<v.length;i++)s+=W[i]*(z(v[i],i)-z(r.v[i],i))**2;return {g:r.genre,d:Math.sqrt(s)}})
+    .sort((a,b)=>a.d-b.d).slice(0,k);
+  const votes={};near.forEach(x=>votes[x.g]=(votes[x.g]||0)+1/(x.d+.1));
+  const tot=Object.values(votes).reduce((a,b)=>a+b,0)||1;
+  const top=Object.entries(votes).map(([genre,s])=>({genre,confidence:+(s/tot).toFixed(2)})).sort((a,b)=>b.confidence-a.confidence);
+  return {genre:top[0].genre,confidence:top[0].confidence,alternatives:top.slice(1,3)};
+}
 async function needPaid(q,r){
   const ent=await entitlement(q.uid);
   if(ent.features.includes(AI))return ent;
@@ -129,13 +154,19 @@ app.post('/ai/genre',needAuth,h(async(q,r)=>{
     ON CONFLICT(user_id,quota,month) DO UPDATE SET used=usage.used+1
     WHERE $4::int IS NULL OR usage.used<$4 RETURNING used`,[String(q.uid),AI,month,limit]);
   if(!u.rows[0])return r.status(429).json({error:'Llegaste al límite mensual de análisis de tu plan.'});
-  r.json({...classify(f),used:u.rows[0].used,limit});
+  const L=await labels(),gs=new Set(L.rows.map(x=>x.genre));
+  const learned=L.rows.length>=8&&gs.size>=2; // con pocos ejemplos usa las reglas por BPM
+  r.json({...(learned?knn(f,L):byRules(f)),source:learned?'ejemplos':'reglas',examples:L.rows.length,used:u.rows[0].used,limit});
 }));
+// El usuario confirma o corrige un género: la canción pasa a ser un ejemplo de entrenamiento
 app.post('/ai/feedback',needAuth,h(async(q,r)=>{
   if(!(await needPaid(q,r)))return;
-  const genre=String(q.body?.genre||'').trim().slice(0,40),f=q.body?.features;
-  if(!genre||!goodFeatures(f))return r.status(400).json({error:'Datos inválidos.'});
+  const genre=String(q.body?.genre||'').trim(),f=q.body?.features;
+  if(!GENRE_LIST.includes(genre)||!goodFeatures(f))return r.status(400).json({error:'Datos inválidos.'});
+  if(f.at)await pool.query("DELETE FROM ai_labels WHERE user_id=$1 AND features->>'at'=$2",[String(q.uid),String(f.at)]);
   await pool.query('INSERT INTO ai_labels(user_id,genre,features) VALUES($1,$2,$3)',[String(q.uid),genre,JSON.stringify(f)]);
-  r.json({ok:true});
-}));app.listen(process.env.PORT||3000,()=>console.log('Servidor escuchando'));
+  LAB.t=0;r.json({ok:true});
+}));
+
+app.listen(process.env.PORT||3000,()=>console.log('Servidor escuchando'));
 init().then(()=>console.log('API lista')).catch(e=>console.error('Error al iniciar:',e.message));
